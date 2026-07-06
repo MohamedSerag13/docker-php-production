@@ -1,0 +1,251 @@
+##################################################################
+# compose.prod.yaml — Production stack for Laravel
+#
+# MySQL runs on the HOST, not in Docker.
+# Connect via DB_HOST=host.docker.internal in .env
+#
+# Usage:
+#   docker compose -f compose.prod.yaml up --build -d
+#   docker compose -f compose.prod.yaml run --rm php-cli php artisan migrate --force
+#   docker compose -f compose.prod.yaml exec supervisor supervisorctl status
+#
+# Required .env vars: APP_NGINX_PORT, REDIS_PASSWORD
+##################################################################
+
+services:
+  # -----------------------------------------------------------------
+  # PHP-FPM — serves PHP requests via FastCGI on port 9000
+  # -----------------------------------------------------------------
+  php-fpm:
+    build:
+      context: .
+      dockerfile: docker/common/php-fpm/Dockerfile
+      target: production
+    image: ${APP_NAME:-laravel}-php-fpm:production
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - app-storage:/var/www/storage
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "php-fpm-healthcheck || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # --- Security ---
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64M,noexec,nosuid
+      - /run:size=8M
+      - /var/www/bootstrap/cache:size=16M
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+    # --- Resource limits ---
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+          pids: 100
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+    networks:
+      - app-network
+
+  # -----------------------------------------------------------------
+  # PHP-CLI — one-off artisan commands, migrations, tinker
+  # -----------------------------------------------------------------
+  php-cli:
+    build:
+      context: .
+      dockerfile: docker/common/php-fpm/Dockerfile
+      target: cli
+    image: ${APP_NAME:-laravel}-php-cli:production
+    env_file: .env
+    tty: true
+    stdin_open: true
+    profiles:
+      - cli
+    volumes:
+      - app-storage:/var/www/storage
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      php-fpm:
+        condition: service_healthy
+    # --- Security ---
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # --- Resource limits ---
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+          pids: 50
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+    networks:
+      - app-network
+
+  # -----------------------------------------------------------------
+  # Nginx — serves static assets + proxies .php to php-fpm:9000
+  #
+  # Runs as non-root (appnginx:1001), listens on 8080 internally.
+  # Set APP_NGINX_PORT in .env (must be unique per app on the host).
+  # -----------------------------------------------------------------
+  nginx:
+    build:
+      context: .
+      dockerfile: docker/production/nginx/Dockerfile
+    image: ${APP_NAME:-laravel}-nginx:production
+    restart: unless-stopped
+    ports:
+      - "${APP_NGINX_PORT:-8081}:8080"
+    volumes:
+      - app-storage:/var/www/storage:ro
+    depends_on:
+      php-fpm:
+        condition: service_healthy
+    # --- Security ---
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16M,noexec,nosuid
+      - /var/cache/nginx:size=64M,uid=1001,gid=1001
+      - /var/run:size=8M,uid=1001,gid=1001
+    cap_drop:
+      - ALL
+    # --- Resource limits ---
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+          pids: 50
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+    networks:
+      - app-network
+
+  # -----------------------------------------------------------------
+  # Redis — caching, sessions, queues
+  # -----------------------------------------------------------------
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    user: "999:999"
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      --maxmemory 128mb
+      --maxmemory-policy allkeys-lru
+      --save ""
+      --appendonly no
+      --rename-command FLUSHALL ""
+      --rename-command FLUSHDB ""
+      --rename-command DEBUG ""
+    volumes:
+      - app-redis:/data
+    # --- Security ---
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16M,noexec,nosuid
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    # --- Resource limits ---
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 192M
+          pids: 30
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+    networks:
+      - app-network
+
+  # -----------------------------------------------------------------
+  # Supervisor — queue workers + scheduler (same code as php-fpm)
+  #
+  # Runs as root so supervisord can spawn www-data workers.
+  # Mitigated: no-new-privileges, cap_drop ALL, read_only, scoped tmpfs.
+  # -----------------------------------------------------------------
+  supervisor:
+    build:
+      context: .
+      dockerfile: docker/production/supervisor/Dockerfile
+      additional_contexts:
+        ${APP_NAME:-laravel}-php-fpm-base: service:php-fpm
+    image: ${APP_NAME:-laravel}-supervisor:production
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - app-storage:/var/www/storage
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      php-fpm:
+        condition: service_healthy
+    # --- Security ---
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64M,noexec,nosuid
+      - /run:size=8M
+      - /var/www/bootstrap/cache:size=16M
+      - /var/log/supervisor:size=16M
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+      - KILL
+    # --- Resource limits ---
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+          pids: 50
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+    networks:
+      - app-network
+
+# ===================================================================
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  app-storage:
+  app-redis:

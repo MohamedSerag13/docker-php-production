@@ -1,0 +1,331 @@
+# ==============================
+# Docker PHP Pipeline
+# ==============================
+#
+# Reusable pipeline for Docker Compose-based PHP/Laravel deployments.
+# Builds on the host, brings containers up, runs artisan commands
+# via a dedicated CLI service, and cleans up stale images/cache.
+#
+# Usage in your project's .gitlab-ci.yml:
+#
+#   include:
+#     - project: 'beetleware/cicd-templates'
+#       file: 'pipelines/docker-php.yaml'
+#       ref: 'main'
+#
+#   my-app-deploy:
+#     extends: .docker_php_deploy_template
+#     variables:
+#       DEPLOY_PATH: "/var/www/myapp"
+#     tags:
+#       - my-runner
+#     rules:
+#       - if: '$CI_COMMIT_BRANCH == "demo"'
+#         when: on_success
+
+stages:
+  - enforce-source
+  - sast
+  - deploy
+  - custom-dast
+
+# ==============================
+# Default Variables
+# ==============================
+
+variables:
+  # ---------- UI Inputs (shown in manual pipeline form) ----------
+  ARTISAN_ONLY:
+    value: "false"
+    description: "Set true to skip build/deploy and run artisan commands only"
+
+  RUN_MIGRATE:
+    value: "false"
+    description: "Run php artisan migrate --force"
+
+  RUN_SEED:
+    value: "false"
+    description: "Run php artisan db:seed --force"
+
+  RUN_MIGRATE_SEED:
+    value: "false"
+    description: "Run php artisan migrate --seed --force"
+
+  RUN_MIGRATE_FRESH_SEED:
+    value: "false"
+    description: "Run php artisan migrate:fresh --seed --force ⚠️ DESTRUCTIVE"
+
+  RUN_OPTIMIZE_CLEAR:
+    value: "false"
+    description: "Run php artisan optimize:clear"
+
+  # ---------- Docker Compose ----------
+
+  COMPOSE_FILE:
+    value: "compose.prod.yaml"
+    description: "Compose file name relative to DEPLOY_PATH"
+
+  DOCKER_BUILD_NO_CACHE:
+    value: "false"
+    description: "Pass --no-cache to docker compose build"
+
+  DOCKER_BUILD_PARALLEL:
+    value: "true"
+    description: "Pass --parallel to docker compose build (BuildKit)"
+
+  DOCKER_BUILD_ARGS:
+    value: ""
+    description: "Extra args appended to docker compose build (e.g. --build-arg FOO=bar)"
+
+  # ---------- Services ----------
+
+  HEALTHCHECK_SERVICE:
+    value: "php-fpm"
+    description: "Service name to health-check after up"
+
+  HEALTHCHECK_CMD:
+    value: "php-fpm-healthcheck"
+    description: "Command to run inside HEALTHCHECK_SERVICE for health verification"
+
+  HEALTHCHECK_WAIT:
+    value: "20"
+    description: "Seconds to wait for containers before health check"
+
+  HEALTHCHECK_RETRIES:
+    value: "3"
+    description: "Number of health-check retry attempts"
+
+  CLI_SERVICE:
+    value: "php-cli"
+    description: "Docker Compose service used for one-off artisan commands"
+
+  PHP_BIN:
+    value: "php"
+    description: "PHP binary inside the CLI container"
+
+  ARTISAN:
+    value: "artisan"
+    description: "Path to artisan relative to the container workdir"
+
+  # ---------- Cleanup ----------
+
+  DOCKER_PRUNE_IMAGES:
+    value: "true"
+    description: "Remove dangling images after build"
+
+  DOCKER_PRUNE_BUILD_CACHE:
+    value: "true"
+    description: "Prune Docker build cache after deploy"
+
+  # ---------- Extra ----------
+
+  EXTRA_ARTISAN_COMMANDS:
+    value: ""
+    description: "Newline-separated artisan commands to run after deploy (e.g. 'storage:link\\nqueue:restart')"
+
+
+# =========================================================
+# REQUIRED VARIABLES (must be defined in each repo)
+# =========================================================
+#
+# DEPLOY_PATH
+#   Absolute path on the host where the project is checked out.
+#   Example: "/var/www/myapp"
+#
+
+
+# ==============================
+# Template
+# ==============================
+
+.docker_php_deploy_template:
+  stage: deploy
+  script:
+    # ─── Validation ─────────────────────────────────────────────────
+    - |
+      if [ -z "$DEPLOY_PATH" ]; then
+        echo "ERROR: DEPLOY_PATH is not set."
+        exit 1
+      fi
+      if [ ! -d "$DEPLOY_PATH" ]; then
+        echo "ERROR: DEPLOY_PATH does not exist: $DEPLOY_PATH"
+        exit 1
+      fi
+      if [ ! -f "$DEPLOY_PATH/$COMPOSE_FILE" ]; then
+        echo "ERROR: Compose file not found: $DEPLOY_PATH/$COMPOSE_FILE"
+        exit 1
+      fi
+
+    # ─── Branch Guards ──────────────────────────────────────────────
+    - |
+      if echo "$CI_COMMIT_REF_NAME" | grep -qE '^(prod|fix)'; then
+        if [ "$RUN_MIGRATE" = "true" ] || [ "$RUN_SEED" = "true" ] || [ "$RUN_MIGRATE_SEED" = "true" ]; then
+          echo "ERROR: RUN_MIGRATE / RUN_SEED / RUN_MIGRATE_SEED are not allowed on prod/fix branches."
+          exit 1
+        fi
+      fi
+
+      if [ "$RUN_MIGRATE_FRESH_SEED" = "true" ]; then
+        if [ "$CI_PROJECT_NAME" != "schoolsuperapp" ] || [ "$CI_COMMIT_REF_NAME" != "development" ]; then
+          echo "ERROR: RUN_MIGRATE_FRESH_SEED is only allowed on schoolsuperapp repo, development branch."
+          echo "Current repo  : $CI_PROJECT_NAME"
+          echo "Current branch: $CI_COMMIT_REF_NAME"
+          exit 1
+        fi
+      fi
+
+    # ─── Conflict Guard ─────────────────────────────────────────────
+    - |
+      if [ "$RUN_MIGRATE_FRESH_SEED" = "true" ] && [ "$RUN_MIGRATE" = "true" ]; then
+        echo "ERROR: Cannot combine RUN_MIGRATE_FRESH_SEED with RUN_MIGRATE."
+        exit 1
+      fi
+
+    # ─── Helper Function ────────────────────────────────────────────
+    - |
+      docker_compose() {
+        docker compose -f "$DEPLOY_PATH/$COMPOSE_FILE" "$@"
+      }
+
+      run_artisan() {
+        echo "→ artisan $*"
+        docker_compose run --rm "$CLI_SERVICE" "$PHP_BIN" "$ARTISAN" "$@"
+      }
+
+    # ─── Artisan-Only Mode ──────────────────────────────────────────
+    - |
+      if [ "$ARTISAN_ONLY" = "true" ]; then
+        echo "════════════════════════════════════════════"
+        echo "  Artisan-only mode — skipping build/deploy"
+        echo "════════════════════════════════════════════"
+
+        if [ "$RUN_MIGRATE_FRESH_SEED" = "true" ]; then
+          echo "⚠️  migrate:fresh --seed — ALL DATA WILL BE LOST"
+          run_artisan migrate:fresh --seed --force
+        fi
+        if [ "$RUN_MIGRATE" = "true" ]; then
+          run_artisan migrate --force
+        fi
+        if [ "$RUN_SEED" = "true" ]; then
+          run_artisan db:seed --force
+        fi
+        if [ "$RUN_MIGRATE_SEED" = "true" ]; then
+          run_artisan migrate --seed --force
+        fi
+        if [ "$RUN_OPTIMIZE_CLEAR" = "true" ]; then
+          run_artisan optimize:clear
+        fi
+
+        if [ -n "$EXTRA_ARTISAN_COMMANDS" ]; then
+          echo "$EXTRA_ARTISAN_COMMANDS" | while IFS= read -r cmd; do
+            [ -z "$cmd" ] && continue
+            run_artisan $cmd
+          done
+        fi
+
+        echo "✓ Artisan-only mode complete."
+        exit 0
+      fi
+
+    # ═════════════════════════════════════════════════════════════════
+    #  FULL DEPLOY
+    # ═════════════════════════════════════════════════════════════════
+
+    # ─── 1. Sync source to deploy path ─────────────────────────────
+    - |
+      echo "Deploying to $DEPLOY_PATH"
+      sudo rsync -a --delete \
+        --exclude='.env' \
+        --exclude='.git' \
+        --exclude='.gitignore' \
+        --exclude='.gitattributes' \
+        ./ "$DEPLOY_PATH/"
+
+    # ─── 2. Build images ────────────────────────────────────────────
+    - |
+      BUILD_FLAGS=""
+      if [ "$DOCKER_BUILD_NO_CACHE" = "true" ]; then
+        BUILD_FLAGS="$BUILD_FLAGS --no-cache"
+      fi
+      if [ "$DOCKER_BUILD_PARALLEL" = "true" ]; then
+        BUILD_FLAGS="$BUILD_FLAGS --parallel"
+      fi
+      if [ -n "$DOCKER_BUILD_ARGS" ]; then
+        BUILD_FLAGS="$BUILD_FLAGS $DOCKER_BUILD_ARGS"
+      fi
+
+      echo "════════════════════════════════════════════"
+      echo "  Building images"
+      echo "  Flags: ${BUILD_FLAGS:-<none>}"
+      echo "════════════════════════════════════════════"
+      docker_compose build $BUILD_FLAGS
+
+    # ─── 3. Bring up services ───────────────────────────────────────
+    - |
+      echo "════════════════════════════════════════════"
+      echo "  Starting services"
+      echo "════════════════════════════════════════════"
+      docker_compose up -d
+
+    # ─── 4. Health check ────────────────────────────────────────────
+    - |
+      echo "Waiting ${HEALTHCHECK_WAIT}s for containers to stabilize..."
+      sleep "$HEALTHCHECK_WAIT"
+      docker_compose ps
+
+      RETRY=0
+      until [ "$RETRY" -ge "$HEALTHCHECK_RETRIES" ]; do
+        if docker_compose exec "$HEALTHCHECK_SERVICE" "$HEALTHCHECK_CMD"; then
+          echo "✓ $HEALTHCHECK_SERVICE is healthy."
+          break
+        fi
+        RETRY=$((RETRY + 1))
+        if [ "$RETRY" -ge "$HEALTHCHECK_RETRIES" ]; then
+          echo "ERROR: $HEALTHCHECK_SERVICE failed health check after $HEALTHCHECK_RETRIES attempts."
+          docker_compose logs --tail=50 "$HEALTHCHECK_SERVICE"
+          exit 1
+        fi
+        echo "Health check attempt $RETRY/$HEALTHCHECK_RETRIES failed, retrying in 5s..."
+        sleep 5
+      done
+
+    # ─── 5. Run artisan commands ────────────────────────────────────
+    - |
+      if [ "$RUN_MIGRATE_FRESH_SEED" = "true" ]; then
+        echo "⚠️  migrate:fresh --seed — ALL DATA WILL BE LOST"
+        run_artisan migrate:fresh --seed --force
+      fi
+      if [ "$RUN_MIGRATE" = "true" ]; then
+        run_artisan migrate --force
+      fi
+      if [ "$RUN_SEED" = "true" ]; then
+        run_artisan db:seed --force
+      fi
+      if [ "$RUN_MIGRATE_SEED" = "true" ]; then
+        run_artisan migrate --seed --force
+      fi
+      if [ "$RUN_OPTIMIZE_CLEAR" = "true" ]; then
+        run_artisan optimize:clear
+      fi
+
+    - |
+      if [ -n "$EXTRA_ARTISAN_COMMANDS" ]; then
+        echo "Running extra artisan commands..."
+        echo "$EXTRA_ARTISAN_COMMANDS" | while IFS= read -r cmd; do
+          [ -z "$cmd" ] && continue
+          run_artisan $cmd
+        done
+      fi
+
+    # ─── 6. Cleanup ─────────────────────────────────────────────────
+    - |
+      if [ "$DOCKER_PRUNE_IMAGES" = "true" ]; then
+        echo "Pruning dangling images..."
+        docker image prune -f || true
+      fi
+      if [ "$DOCKER_PRUNE_BUILD_CACHE" = "true" ]; then
+        echo "Pruning build cache..."
+        docker builder prune -f --filter "until=24h" || true
+      fi
+
+    - echo "✓ Docker deploy complete."
