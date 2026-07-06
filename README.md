@@ -10,7 +10,6 @@ A complete reference for dockerizing any Laravel app with hardened security, hos
 laravel-docker/
 ├── compose.prod.yaml                    # Docker Compose (templatized)
 ├── env.docker.example                   # Docker-specific .env vars
-├── HANDBOOK.md                          # This file
 │
 ├── docker/
 │   ├── common/php-fpm/
